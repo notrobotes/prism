@@ -4,20 +4,21 @@ import { tokenize } from './tokenize.js';
 import { resolve, tokenizeByNamedGroups } from './util.js';
 
 /**
+ * Matches the patterns of `grammar` against `text`, in order.
+ *
  * @this {Prism}
  * @param {string} text
- * @param {LinkedList<string | Token>} tokenList
  * @param {GrammarTokens} grammar
- * @param {LinkedListHeadNode<string | Token> | LinkedListMiddleNode<string | Token>} startNode
- * @param {number} startPos
- * @param {RematchOptions} [rematch]
- * @returns {void}
+ * @returns {TokenStream}
  */
-export function _matchGrammar (text, tokenList, grammar, startNode, startPos, rematch) {
+export function _matchGrammar (text, grammar) {
 	const prism = this ?? singleton;
 
 	// @ts-ignore
 	grammar = resolve.call(prism, grammar);
+
+	/** @type {Matcher[]} */
+	const matchers = [];
 
 	for (const token in grammar) {
 		const tokenValue = grammar[token];
@@ -25,7 +26,7 @@ export function _matchGrammar (text, tokenList, grammar, startNode, startPos, re
 			!grammar.hasOwnProperty(token) ||
 			token.startsWith('$') ||
 			!tokenValue ||
-			typeof tokenValue === 'function' // functional tokens ($inside for now) are handled on L170, and we should ignore them in all other cases
+			typeof tokenValue === 'function' // functional tokens ($inside for now) are handled in `matchRest`, and we should ignore them in all other cases
 		) {
 			continue;
 		}
@@ -33,12 +34,8 @@ export function _matchGrammar (text, tokenList, grammar, startNode, startPos, re
 		const patterns = Array.isArray(tokenValue) ? tokenValue : [tokenValue];
 
 		for (let j = 0; j < patterns.length; ++j) {
-			if (rematch && rematch.cause === `${token},${j}`) {
-				return;
-			}
-
-			const patternObj = toGrammarToken(patterns[j]);
-			let { pattern, lookbehind = false, greedy = false, alias, inside } = patternObj;
+			const grammarToken = toGrammarToken(patterns[j]);
+			let { pattern, lookbehind = false, greedy = false, alias, inside } = grammarToken;
 			const insideGrammar = resolve.call(prism, inside);
 
 			let flagsToAdd = '';
@@ -54,107 +51,83 @@ export function _matchGrammar (text, tokenList, grammar, startNode, startPos, re
 			}
 
 			if (flagsToAdd) {
-				patternObj.pattern = pattern = RegExp(pattern.source, pattern.flags + flagsToAdd);
+				grammarToken.pattern = pattern = RegExp(pattern.source, pattern.flags + flagsToAdd);
 			}
 
-			for (
-				// iterate the token list and keep track of the current token/string position
-				let currentNode = startNode.next, pos = startPos;
-				currentNode.next !== null;
-				pos += currentNode.value.length, currentNode = currentNode.next
-			) {
-				if (rematch && pos >= rematch.reach) {
-					break;
-				}
+			// Field by field, because a spread makes matching slower
+			matchers.push({
+				token,
+				pattern,
+				lookbehind,
+				greedy,
+				alias,
+				insideGrammar,
+				match: undefined,
+			});
+		}
+	}
 
-				let str = currentNode.value;
+	/** @type {TokenStream} */
+	const tokenList = [];
+	matchRest.call(prism, text, tokenList, matchers, 0, 0, text.length);
 
-				if (tokenList.length > text.length) {
-					// Something went terribly wrong, ABORT, ABORT!
-					return;
-				}
+	return tokenList;
+}
 
-				if (str instanceof Token) {
-					continue;
-				}
+/**
+ * Matches `matchers[index]` and all later patterns against the text from `pos` to `end`.
+ *
+ * Later patterns get the text before a match first, because a greedy one can match across the start of that match.
+ * Then the match makes no token, and its pattern searches again after the greedy match.
+ * So no token has to be removed later. For example, in `'http://a'`, a comment pattern finds `//a'`,
+ * but a greedy string pattern gets `'http:` first and matches the whole string.
+ *
+ * @this {Prism}
+ * @param {string} text
+ * @param {TokenStream} tokenList
+ * @param {Matcher[]} matchers All patterns of the grammar, in order
+ * @param {number} index
+ * @param {number} pos
+ * @param {number} end
+ * @returns {number} Where the matched text ends. A greedy match can end past `end`
+ */
+function matchRest (text, tokenList, matchers, index, pos, end) {
+	const prism = this;
+	let str = text.slice(pos, end);
 
-				let removeCount = 1; // this is the to parameter of removeBetween
-				/** @type {RegExpExecArray | null} */
-				let match = null;
+	for (; index < matchers.length; index++) {
+		const matcher = matchers[index];
+		const { token, pattern, lookbehind, greedy, alias, insideGrammar } = matcher;
+		let empty = -1;
 
-				if (greedy) {
-					match = matchPattern(pattern, pos, text, lookbehind);
-					if (!match || match.index >= text.length) {
-						break;
-					}
+		while (true) {
+			const match = greedy
+				? matchGreedy(matcher, pos, text)
+				: matchPattern(pattern, 0, str, lookbehind);
+			if (!match) {
+				break;
+			}
 
-					const from = match.index;
-					const to = match.index + match[0].length;
-					let p = pos;
+			// A greedy match ran on the whole text, so its index stays absolute.
+			// `tokenizeByNamedGroups` needs that to read the absolute `match.indices`.
+			const start = greedy ? match.index : pos + match.index;
 
-					// find the node that contains the match
-					p += currentNode.value.length;
-					while (from >= p) {
-						currentNode = currentNode.next;
-						if (currentNode.next === null) {
-							throw new Error(
-								'The linked list and the actual text have become de-synced'
-							);
-						}
-						p += currentNode.value.length;
-					}
-					// adjust pos (and p)
-					p -= currentNode.value.length;
-					pos = p;
+			// A greedy match past `end` starts in text that another call matches.
+			// An empty match repeats right after its own token, so without a stop the loop never ends
+			if ((greedy && start >= end) || (!match[0] && start === empty)) {
+				break;
+			}
 
-					// the current node is a Token, then the match starts inside another Token, which is invalid
-					if (currentNode.value instanceof Token) {
-						continue;
-					}
+			if (start > pos) {
+				pos = matchRest.call(prism, text, tokenList, matchers, index + 1, pos, start);
+			}
 
-					// find the last node which is affected by this match
-					/** @type {LinkedListMiddleNode<string | Token> | LinkedListTailNode<string | Token>} */
-					let k = currentNode;
-					for (; k.next !== null && (p < to || typeof k.value === 'string'); k = k.next) {
-						removeCount++;
-						p += k.value.length;
-					}
-					removeCount--;
-
-					// replace with the new match
-					str = text.slice(pos, p);
-				}
-				else {
-					match = matchPattern(pattern, 0, str, lookbehind);
-					if (!match) {
-						continue;
-					}
-				}
-
-				// A greedy match ran on the whole text, so its index stays absolute.
-				// `tokenizeByNamedGroups` needs that to read the absolute `match.indices`.
-				const from = greedy ? match.index - pos : match.index;
+			// If `pos` is past `start`, a greedy match took the start of this match
+			if (pos === start) {
 				const matchStr = match[0];
 
 				/** @type {TokenStream | string} */
 				let content = matchStr;
-
-				const before = str.slice(0, from);
-				const after = str.slice(from + matchStr.length);
-
-				const reach = pos + str.length;
-				if (rematch && reach > rematch.reach) {
-					rematch.reach = reach;
-				}
-
-				let removeFrom = currentNode.prev;
-
-				if (before) {
-					removeFrom = tokenList.addAfter(removeFrom, before);
-					pos += before.length;
-				}
-
-				tokenList.removeRange(removeFrom, removeCount);
 
 				const byGroups = match.groups ? tokenizeByNamedGroups(match) : null;
 				if (byGroups?.some(arg => typeof arg === 'object')) {
@@ -192,39 +165,56 @@ export function _matchGrammar (text, tokenList, grammar, startNode, startPos, re
 				}
 
 				const wrapped = new Token(token, content, alias, matchStr);
-				currentNode = tokenList.addAfter(removeFrom, wrapped);
+				tokenList.push(wrapped);
 
-				if (after) {
-					tokenList.addAfter(currentNode, after);
-				}
-
-				if (removeCount > 1) {
-					// at least one Token object was removed, so we have to do some rematching
-					// this can only happen if the current pattern is greedy
-
-					/** @type {RematchOptions} */
-					const nestedRematch = {
-						cause: `${token},${j}`,
-						reach,
-					};
-					_matchGrammar.call(
-						prism,
-						text,
-						tokenList,
-						grammar,
-						currentNode.prev,
-						pos,
-						nestedRematch
-					);
-
-					// the reach might have been extended because of the rematching
-					if (rematch && nestedRematch.reach > rematch.reach) {
-						rematch.reach = nestedRematch.reach;
-					}
+				pos += matchStr.length;
+				if (!matchStr) {
+					empty = pos;
+					// Otherwise `matchGreedy` returns this match again, the loop stops, and later matches are lost.
+					// In Smarty, `{literal}{/literal}{literal}{$a}{/literal}` then highlights `{$a}` as a variable
+					matcher.match = undefined;
 				}
 			}
+
+			if (pos >= end) {
+				return pos;
+			}
+			str = text.slice(pos, end);
 		}
 	}
+
+	tokenList.push(str);
+	return end;
+}
+
+/**
+ * Finds the first match of a greedy pattern at or after `pos`.
+ *
+ * The last match is reused while it starts at or after `pos`. This saves a search.
+ * A new search can also miss that match when a token already has its lookbehind text:
+ * `/(a)b/` finds `b` in `xab` from 0, but not from 2.
+ *
+ * If the last match ends before `pos`, the search starts one character before `pos`, so that a lookbehind group
+ * can use the end of the token there, such as the closing quote before a comment. It must not use more of the token:
+ * in `a; // new object of this type`, the word `type` would make a class name of the next line.
+ *
+ * @param {Matcher} matcher
+ * @param {number} pos
+ * @param {string} text
+ */
+function matchGreedy (matcher, pos, text) {
+	const { pattern, lookbehind } = matcher;
+	// A sticky pattern matches only where the search starts, so its last result says nothing about `pos`
+	let match = pattern.sticky ? undefined : matcher.match;
+	let from = match && match.index + match[0].length < pos ? pos - 1 : pos;
+
+	while (match === undefined || (match && match.index < pos)) {
+		// `from` always grows. From inside a surrogate pair, a `u` pattern matches at the start of the pair again and again
+		match = matchPattern(pattern, from++, text, lookbehind);
+	}
+
+	matcher.match = match;
+	return match;
 }
 
 /**
@@ -259,32 +249,17 @@ function toGrammarToken (pattern) {
 }
 
 /**
- * @typedef {object} RematchOptions
- * @property {string} cause
- * @property {number} reach
+ * @typedef {object} Matcher A pattern of the grammar, with the name of its token and its last match
+ * @property {string} token
+ * @property {RegExp} pattern
+ * @property {boolean} lookbehind
+ * @property {boolean} greedy
+ * @property {GrammarToken['alias']} alias
+ * @property {Grammar | Function | undefined} insideGrammar
+ * @property {RegExpExecArray | null | undefined} match The last match of a greedy pattern, `null` if there are no more
  */
 
 /**
  * @import { Prism } from '../prism.js';
  * @import { Grammar, GrammarToken, GrammarTokens, TokenStream, RegExpLike } from '../../types.d.ts';
- */
-
-/**
- * @template T
- * @typedef {import('../../core/linked-list.js').LinkedList<T>} LinkedList
- */
-
-/**
- * @template T
- * @typedef {import('../../core/linked-list.js').LinkedListHeadNode<T>} LinkedListHeadNode
- */
-
-/**
- * @template T
- * @typedef {import('../../core/linked-list.js').LinkedListMiddleNode<T>} LinkedListMiddleNode
- */
-
-/**
- * @template T
- * @typedef {import('../../core/linked-list.js').LinkedListTailNode<T>} LinkedListTailNode
  */
